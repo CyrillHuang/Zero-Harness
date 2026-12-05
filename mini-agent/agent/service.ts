@@ -826,6 +826,7 @@ export class AgentPlugin extends Service {
 
     let messages = withTrailing(initialMessages)
     let retryCount = 0
+    let midStreamRetryCount = 0
     const callOptions: LlmCallOptions | undefined =
       this.options.effort !== undefined || options.toolChoice !== undefined
         ? {
@@ -834,9 +835,12 @@ export class AgentPlugin extends Service {
           }
         : undefined
     while (true) {
+      let hadPartialStream = false
       try {
         const reply = this.context.llm.supportsStream(this.options.provider)
-          ? await this.streamReply(messages, tools, system, callOptions)
+          ? await this.streamReply(messages, tools, system, callOptions, () => {
+              hadPartialStream = true
+            })
           : await this.context.llm.request(
               this.options.provider,
               messages,
@@ -870,9 +874,26 @@ export class AgentPlugin extends Service {
           async (): Promise<RequestErrorAction> => undefined,
         )
         this.phase.abort.signal.throwIfAborted()
-        if (action?.kind !== "retry") throw normalizeLlmError(error)
-        retryCount += 1
-        messages = withTrailing(this.session.messages())
+        if (action?.kind === "retry") {
+          retryCount += 1
+          messages = withTrailing(this.session.messages())
+          continue
+        }
+        // 流式响应中途断流时 adapter 为防拼接损坏不会自行重试；此处已丢弃半成品且未落盘，可无损重发。
+        if (
+          hadPartialStream &&
+          midStreamRetryCount < MAX_MID_STREAM_RETRIES &&
+          isRetryableMidStreamFailure(failure)
+        ) {
+          await sleepWithSignal(
+            MID_STREAM_RETRY_BASE_MS * (2 ** midStreamRetryCount),
+            this.phase.abort.signal,
+          )
+          midStreamRetryCount += 1
+          messages = withTrailing(this.session.messages())
+          continue
+        }
+        throw normalizeLlmError(error)
       }
     }
   }
@@ -929,6 +950,7 @@ export class AgentPlugin extends Service {
     tools: ReturnType<typeof this.context.prompt.assemble>["tools"],
     system: string,
     callOptions?: LlmCallOptions,
+    onDelta?: () => void,
   ): Promise<AssistantReply> {
     if (this.phase.kind !== "running") {
       throw new Error("stream reply requires a running phase")
@@ -949,6 +971,7 @@ export class AgentPlugin extends Service {
       callOptions,
     )) {
       signal.throwIfAborted()
+      onDelta?.()
       emitSafelyFrom(this.context, this, "agent/assistant-delta", delta)
       if (delta.text) {
         text += delta.text
@@ -1232,6 +1255,33 @@ export class AgentPlugin extends Service {
       if (this.pending() > 0) this.wakeDriver()
     }
   }
+}
+
+const MAX_MID_STREAM_RETRIES = 2
+const MID_STREAM_RETRY_BASE_MS = 400
+
+function isRetryableMidStreamFailure(failure: LlmFailure): boolean {
+  if (failure.code === "NETWORK" || failure.code === "QUOTA") return true
+  return failure.status !== undefined && failure.status >= 500 && failure.status < 600
+}
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason)
+      return
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal?.reason)
+    }
+    signal?.addEventListener("abort", onAbort, { once: true })
+  })
 }
 
 function mergeStreamingField(current: string, incoming: string | undefined): string {

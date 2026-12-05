@@ -111,4 +111,78 @@ if (!result.messages.some((message) =>
 }
 
 await context.fiber.dispose()
+
+// 2. Mid-stream NETWORK drop (after partial reasoning/text deltas) discards partial attempt and retries cleanly
+{
+  const netCtx = new Context()
+  await netCtx.plugin(PromptService)
+  await netCtx.plugin(llmPlugin)
+  await netCtx.plugin(approvalPlugin)
+  await netCtx.plugin(toolRegistryPlugin)
+  await netCtx.plugin(SessionPlugin)
+
+  const netSession = netCtx.sessions.create({ cwd: process.cwd(), name: "stream-net-drop" })
+  netCtx.sessions.select(netSession.sessionId)
+
+  let attempts = 0
+  netCtx.llm.registerAdapter("stream-net-drop", {
+    model: "stream-net-drop-model",
+    async call(): Promise<AssistantReply> {
+      throw new Error("should use stream()")
+    },
+    async *stream(): AsyncGenerator<LlmDelta> {
+      attempts += 1
+      if (attempts === 1) {
+        yield { reasoning: "partial thought" }
+        yield { text: "partial broken answer" }
+        throw createLlmRequestError({ code: "NETWORK", message: "terminated" })
+      }
+      yield { text: "clean retried answer" }
+      yield { finishReason: "stop" }
+    },
+  })
+
+  const netDiscarded: Array<{ turn: number; step: number }> = []
+  const detachNet = netCtx.on("agent/assistant-attempt-discard", (payload) => {
+    netDiscarded.push(payload)
+  })
+  await netCtx.plugin(AgentPlugin, { provider: "stream-net-drop" })
+
+  const netResult = await netCtx.agent.run({ userText: "solve carefully" })
+  detachNet()
+
+  if (attempts !== 2) {
+    throw new Error(`expected 2 attempts for mid-stream NETWORK drop, got ${attempts}`)
+  }
+  if (netDiscarded.length !== 1) {
+    throw new Error(`expected 1 attempt discard on mid-stream NETWORK drop, got ${netDiscarded.length}`)
+  }
+  if (netResult.reason.kind !== "completed" || netResult.finalText !== "clean retried answer") {
+    throw new Error(`mid-stream NETWORK drop did not recover cleanly: ${JSON.stringify(netResult.reason)} / ${netResult.finalText}`)
+  }
+  if (netResult.messages.some((m) => m.role === "assistant" && m.text.includes("partial broken"))) {
+    throw new Error("discarded partial text leaked into persisted session")
+  }
+
+  // Pre-delta NETWORK errors remain owned by adapter retry (no multiplicative retry amplification in AgentPlugin)
+  let preDeltaAttempts = 0
+  netCtx.llm.registerAdapter("pre-delta-net-fail", {
+    model: "pre-delta-net-fail-model",
+    async call(): Promise<AssistantReply> {
+      throw new Error("should use stream()")
+    },
+    async *stream(): AsyncGenerator<LlmDelta> {
+      preDeltaAttempts += 1
+      throw createLlmRequestError({ code: "NETWORK", message: "fetch failed" })
+    },
+  })
+  netCtx.agent.setProvider("pre-delta-net-fail")
+  const preDeltaResult = await netCtx.agent.run({ userText: "ping" })
+  if (preDeltaAttempts !== 1 || preDeltaResult.reason.kind !== "error") {
+    throw new Error(`pre-delta NETWORK failure must not multiply retries in AgentPlugin: attempts=${preDeltaAttempts}, reason=${JSON.stringify(preDeltaResult.reason)}`)
+  }
+
+  await netCtx.fiber.dispose()
+}
+
 console.log("agent streaming overflow acceptance passed")

@@ -248,6 +248,75 @@ try {
   }
   assert.equal(malformedCode, "PROVIDER", "genuinely malformed JSON must remain non-retryable PROVIDER")
 
+  // 8. Mid-read SSE transport error (e.g. undici TypeError: terminated) classifies as NETWORK
+  //    and retries automatically when no delta was emitted yet
+  globalThis.fetch = async () => {
+    const brokenBody = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.error(new TypeError("terminated"))
+      },
+    })
+    return new Response(brokenBody, { status: 200 })
+  }
+  let streamDropCode = ""
+  try {
+    for await (const _chunk of streamOpenAICompatibleModel(
+      { baseUrl: "https://x.invalid", apiKey: "k" },
+      { model: "m", messages: [] },
+    )) {
+      // never yields
+    }
+  } catch (error) {
+    streamDropCode = (error as LlmRequestError).code
+  }
+  assert.equal(streamDropCode, "NETWORK", "SSE transport drop (TypeError: terminated) must classify as NETWORK")
+
+  let streamDropAttempts = 0
+  globalThis.fetch = async () => {
+    streamDropAttempts += 1
+    if (streamDropAttempts === 1) {
+      const brokenBody = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.error(new TypeError("terminated"))
+        },
+      })
+      return new Response(brokenBody, { status: 200 })
+    }
+    const okBody = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "stream recovered" }, finish_reason: "stop" }] })}\n\n`,
+        ))
+        controller.enqueue(encoder.encode("data: [DONE]\n\n"))
+        controller.close()
+      },
+    })
+    return new Response(okBody, { status: 200 })
+  }
+  const streamRetryAdapter = createOpenAICompatibleAdapter(
+    {
+      provider: "test-stream-drop",
+      baseUrlEnv: "TEST_BASE_URL",
+      apiKeyEnv: "TEST_API_KEY",
+      modelEnv: "TEST_MODEL",
+      contextWindowEnv: "TEST_CTX",
+      maxRetries: 2,
+      baseRetryDelayMs: 5,
+    },
+    {
+      TEST_BASE_URL: "https://x.invalid/v1",
+      TEST_API_KEY: "secret",
+      TEST_MODEL: "test-model",
+      TEST_CTX: "65536",
+    },
+  )
+  let recoveredStreamText = ""
+  for await (const delta of streamRetryAdapter.stream!([{ role: "user", text: "hi" }], [])) {
+    if (delta.text) recoveredStreamText += delta.text
+  }
+  assert.equal(streamDropAttempts, 2, "pre-delta SSE transport drop must trigger automatic retry")
+  assert.equal(recoveredStreamText, "stream recovered")
+
   console.log("llm resilience and usage acceptance passed")
 } finally {
   globalThis.fetch = originalFetch

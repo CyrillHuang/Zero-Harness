@@ -3,9 +3,9 @@ import type { AssistantReply, LlmDelta, LlmUsage, Message, ToolSchema } from "..
 import {
   createLlmRequestError,
   isContextWindowExceededError,
+  LlmRequestError,
   normalizeLlmError,
   type LlmErrorCode,
-  type LlmRequestError,
 } from "./errors.js"
 import type { LlmAdapter, LlmToolChoice, ReasoningEffort } from "./service.js"
 import { parseSse } from "./sse.js"
@@ -317,7 +317,14 @@ export async function* streamOpenAICompatibleModel(
         { cause: error },
       )
     }
-    throw normalizeLlmError(error)
+    if (error instanceof LlmRequestError) throw error
+    throw createLlmRequestError(
+      {
+        message: errorMessage(error),
+        code: "NETWORK",
+      },
+      { cause: error },
+    )
   } finally {
     clearIdleTimer()
     signal?.removeEventListener("abort", onExternalAbort)
