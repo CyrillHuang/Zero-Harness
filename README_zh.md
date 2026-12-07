@@ -1,8 +1,20 @@
-# Mini-Harness
+# Zero Harness
 
 [English](README.md) | 中文
 
 基于 TypeScript 与 [`@deepseek-ai/cordis`](https://github.com/deepseek-ai/deepseek-harness) 构建的轻量级终端 AI 编程 Agent。
+
+## 评测基准（Terminal-Bench 4.1）
+
+基于官方 Harbor 框架在全部 **63 道 CPU-only 任务**上实测（`DeepSeek V4.1 Flash`，`effort=max`，单轮 Pass@1）：
+
+| Agent | 通过数 | 通过率 | KV Cache 命中率 | 报错数 |
+| :--- | :---: | :---: | :---: | :---: |
+| **Zero Harness** | **21 / 63** | **33.3%** | **99.5%** | **0** |
+| `@deepseek-ai/dsh` | 19 / 63 | 30.2% | 99.7% | 3 |
+| *Claude Code（官方 5 轮参考）* | *123 / 315 (63 CPU)* | *39.0% (66 题: 38.5% ± 3.8%)* | *-* | *0* |
+
+在线交互式报告与全部 63 题完整执行轨迹：**https://zero-harness-eval.cyrill5718.workers.dev/**
 
 ## 快速开始
 
@@ -10,24 +22,24 @@
 
 ```bash
 pnpm install
-pnpm run mini-agent
+pnpm run zero
 ```
 
-也可以全局链接后，在任意项目目录下直接运行 `mini-agent`：
+也可以全局链接后，在任意项目目录下直接运行 `zero`：
 
 ```bash
 pnpm link --global
-mini-agent
+zero
 ```
 
-启动后在应用内使用 `/provider` 和 `/model` 配置 API Key 与模型。
+启动后在应用内使用 `/provider` 和 `/model` 配置 API Key 与模型；同时支持 `zero -p "<prompt>" [--json]` 非交互无头模式。
 
 ## 核心特性
 
-- **多提供商**：支持 DeepSeek 和千问（Qwen），通过 `/provider`、`/model`、`/effort` 切换。
-- **安全编辑与回滚**：支持先读后改与外部改动防覆盖保护、统一 Diff 预览，以及 `/undo` 一键撤回上一轮文件修改。
-- **会话与运行中纠偏**：按项目持久化会话，支持崩溃恢复、手动/自动上下文压缩（`/compact`），以及运行中直接输入插话纠偏。
-- **子 Agent 与并发**：支持只读并发的 `explore` 与读写隔离的 `worker` 子 Agent、实时展开进度与后台 `bash` 任务。
+- **多提供商与长上下文**：支持 DeepSeek（Flash/V4 原生 1M 窗口）与千问（Qwen），支持 `/provider`、`/model`、`/effort` 切换、SSE 中途断流自动重试及前缀稳定 KV Cache 保活。
+- **安全编辑与多模态工具**：先读后改与外部改动防覆盖保护、统一 Diff 预览、`/undo` 回滚、跨调用持久化 `cwd` 的 `bash`（带头尾截断与全量落盘），以及原生图片 `read`。
+- **事件溯源会话与运行中纠偏**：只追加事件日志 + 上下文投影架构，支持崩溃恢复、Observation Masking 与流式压缩（`/compact`），以及运行中直接插话纠偏。
+- **MCP、Skills 与子 Agent**：零依赖 MCP Client（支持 `stdio` / `SSE` / `Streamable-HTTP`）、渐进式 `SKILL.md` 发现、只读 `explore` / 隔离 `worker` 子 Agent 并发及后台 `bash` 任务。
 
 ## 安全分层
 
