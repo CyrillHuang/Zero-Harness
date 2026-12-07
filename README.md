@@ -28,7 +28,7 @@ pnpm run zero
 Or link globally to run `zero` directly in any project directory:
 
 ```bash
-pnpm link --global
+npm link
 zero
 ```
 

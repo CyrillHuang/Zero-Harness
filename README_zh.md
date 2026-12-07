@@ -28,7 +28,7 @@ pnpm run zero
 也可以全局链接后，在任意项目目录下直接运行 `zero`：
 
 ```bash
-pnpm link --global
+npm link
 zero
 ```
 
