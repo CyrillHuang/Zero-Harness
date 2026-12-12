@@ -8,6 +8,7 @@ import type {
 import { randomUUID } from "node:crypto"
 import { errorMessage, isSessionLineage } from "../core/utils.js"
 import type { ApprovalOutcome } from "../tools/permission.js"
+import { isValidSnapshotTree } from "./shadow-git.js"
 import type { SessionStore } from "./store.js"
 import {
   deriveSessionHistory,
@@ -77,6 +78,8 @@ export type UndoTurnInspection =
       turn: number
       userPrompt?: string
       hadExternalMutations: boolean
+      hadShellMutations: boolean
+      snapshotTree?: string
     }>
   | Readonly<{
       canUndo: false
@@ -147,6 +150,10 @@ export type SessionEventMap = {
   }
   "turn/start": {
     data: { turn: number }
+    surfaceOp?: never
+  }
+  "turn/snapshot": {
+    data: { turn: number; snapshotTree: string }
     surfaceOp?: never
   }
   "turn/end": {
@@ -773,12 +780,21 @@ export class Session {
     }
 
     let userPrompt: string | undefined
+    let snapshotTree: string | undefined
     const mutatingCallIds = new Set<string>()
+    const shellCallIds = new Set<string>()
     let hadExternalMutations = false
+    let hadShellMutations = false
     for (let i = startIndex; i <= endIndex; i += 1) {
       const entry = this.log[i]
       if (!entry) continue
       if (
+        snapshotTree === undefined &&
+        entry.type === "turn/snapshot" &&
+        entry.data.turn === targetTurn
+      ) {
+        snapshotTree = entry.data.snapshotTree
+      } else if (
         userPrompt === undefined &&
         entry.type === "user/message" &&
         entry.surfaceOp === "append"
@@ -792,11 +808,19 @@ export class Session {
       ) {
         mutatingCallIds.add(entry.data.id)
       } else if (
-        entry.type === "tool/result" &&
-        !entry.data.isError &&
-        mutatingCallIds.has(entry.data.toolCallId)
+        entry.type === "tool/call" &&
+        (entry.data.name === "bash" || entry.data.name === "job_start")
       ) {
-        hadExternalMutations = true
+        shellCallIds.add(entry.data.id)
+      } else if (
+        entry.type === "tool/result" &&
+        !entry.data.isError
+      ) {
+        if (mutatingCallIds.has(entry.data.toolCallId)) {
+          hadExternalMutations = true
+        } else if (shellCallIds.has(entry.data.toolCallId)) {
+          hadShellMutations = true
+        }
       }
     }
 
@@ -805,6 +829,8 @@ export class Session {
       turn: targetTurn,
       ...(userPrompt !== undefined ? { userPrompt } : {}),
       hadExternalMutations,
+      hadShellMutations,
+      ...(snapshotTree !== undefined ? { snapshotTree } : {}),
     }
   }
 
@@ -1006,6 +1032,7 @@ const eventDataRules: Record<keyof SessionEventMap, (data: unknown) => boolean> 
     )
   },
   "turn/start": isTurnBoundary,
+  "turn/snapshot": isTurnSnapshot,
   "turn/end": isTurnEnd,
   "turn/undo": isTurnUndo,
   "step/start": isStepBoundary,
@@ -1154,6 +1181,12 @@ function normalizeSessionLineage(lineage?: SessionLineage): SessionLineage {
     ...(parentSession ? { parentSession } : {}),
     delegationDepth,
   }
+}
+
+function isTurnSnapshot(data: unknown): boolean {
+  if (!isTurnBoundary(data)) return false
+  const snapshot = data as { snapshotTree?: unknown }
+  return isValidSnapshotTree(snapshot.snapshotTree)
 }
 
 function isStepBoundary(data: unknown): boolean {

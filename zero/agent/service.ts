@@ -8,6 +8,10 @@ import {
   type TurnEndReason,
 } from "../session/session.js"
 import { TurnUndoTracker } from "../session/undo.js"
+import {
+  captureWorkspaceSnapshot,
+  restoreWorkspaceSnapshot,
+} from "../session/shadow-git.js"
 import type {
   CompactionPlan,
   CompactionPolicy,
@@ -207,6 +211,16 @@ const STEP_BUDGET_WRAPUP_MESSAGE: UserMessage = Object.freeze({
   text: "[Step budget reached] Do not call any more tools. Synthesize and return the best possible final answer or status report based strictly on the evidence and progress gathered so far.",
 })
 
+/** 纯只读工具集合：不修改工作区文件，调用前无需触发 Shadow Git 快照。 */
+const READ_ONLY_SNAPSHOT_EXEMPT_TOOLS = new Set([
+  "read",
+  "list",
+  "glob",
+  "grep",
+  "job_status",
+  "job_output",
+])
+
 /** Phase-1 工具输出裁剪至少需把占用压低到阈值下方 15% 窗口空间，避免边际裁剪反复击穿前缀 KV Cache。 */
 const PRUNE_MIN_HEADROOM_RATIO = 0.15
 
@@ -225,6 +239,7 @@ export class AgentPlugin extends Service {
   private readonly tokenMeter: TokenMeter
   private readonly usageMeter?: UsageAnchoredTokenMeter
   private readonly undoTracker = new TurnUndoTracker()
+  private turnSnapshotCaptured = false
   private readonly prunedToolOutputs = new Map<string, { generation: number; ids: Set<string> }>()
 
   constructor(
@@ -419,20 +434,50 @@ export class AgentPlugin extends Service {
       return { undone: false, reason: inspection.reason }
     }
 
-    const hasSnapshot = this.undoTracker.hasSnapshot(session.sessionId, inspection.turn)
-    if (inspection.hadExternalMutations && !hasSnapshot) {
-      return {
-        undone: false,
-        reason: "missing-snapshot",
-        turn: inspection.turn,
-      }
-    }
+    const hasMemorySnapshot = this.undoTracker.hasSnapshot(session.sessionId, inspection.turn)
+    let restored: { restoredFiles: string[]; untrackedBashCount: number }
 
-    const restored = await this.undoTracker.restoreTurn(
-      session.sessionId,
-      inspection.turn,
-      session.cwd,
-    )
+    if (inspection.snapshotTree && session.cwd) {
+      try {
+        const shadowRestored = await restoreWorkspaceSnapshot(
+          session.cwd,
+          inspection.snapshotTree,
+        )
+        restored = {
+          restoredFiles: shadowRestored.restoredFiles,
+          untrackedBashCount: 0,
+        }
+      } catch {
+        if (hasMemorySnapshot) {
+          restored = await this.undoTracker.restoreTurn(
+            session.sessionId,
+            inspection.turn,
+            session.cwd,
+          )
+        } else if (inspection.hadExternalMutations || inspection.hadShellMutations) {
+          return {
+            undone: false,
+            reason: "missing-snapshot",
+            turn: inspection.turn,
+          }
+        } else {
+          restored = { restoredFiles: [], untrackedBashCount: 0 }
+        }
+      }
+    } else {
+      if (inspection.hadExternalMutations && !hasMemorySnapshot) {
+        return {
+          undone: false,
+          reason: "missing-snapshot",
+          turn: inspection.turn,
+        }
+      }
+      restored = await this.undoTracker.restoreTurn(
+        session.sessionId,
+        inspection.turn,
+        session.cwd,
+      )
+    }
 
     await session.recordUndo(inspection.turn, restored.restoredFiles)
     this.usageMeter?.reset()
@@ -1044,6 +1089,32 @@ export class AgentPlugin extends Service {
     })
   }
 
+  /** 在本轮首个可能产生副作用的工具调用前懒拍一次工作区快照（纯问答与只读探索零开销）。 */
+  private async ensureTurnSnapshotForCalls(
+    calls: readonly ToolCall[],
+    phase: RunningPhase,
+  ): Promise<void> {
+    if (this.turnSnapshotCaptured || this.undoTracker.isForwarded) return
+    if (!calls.some((call) => !READ_ONLY_SNAPSHOT_EXEMPT_TOOLS.has(call.name))) return
+
+    this.turnSnapshotCaptured = true
+    const snapshotTree = this.session.cwd
+      ? await captureWorkspaceSnapshot(this.session.cwd, {
+          signal: phase.abort.signal,
+        })
+      : undefined
+    phase.abort.signal.throwIfAborted()
+
+    if (snapshotTree) {
+      await this.session.append({
+        type: "turn/snapshot",
+        data: { turn: phase.turn, snapshotTree },
+      })
+    } else {
+      this.undoTracker.beginTurn(this.session.sessionId, phase.turn)
+    }
+  }
+
   /** 并发执行安全调用，独占调用形成屏障，结果始终按模型顺序提交。 */
   private async executeToolCalls(calls: readonly ToolCall[]): Promise<void> {
     if (this.phase.kind !== "running") {
@@ -1051,6 +1122,7 @@ export class AgentPlugin extends Service {
     }
 
     const phase = this.phase
+    await this.ensureTurnSnapshotForCalls(calls, phase)
     const committer = createOrderedCommitter<ToolExecutionResult>(
       calls.length,
       (completion) => this.commitToolResult(completion),
@@ -1088,8 +1160,8 @@ export class AgentPlugin extends Service {
     let finished = false
     const maxSteps = this.options.maxSteps ?? 64
 
+    this.turnSnapshotCaptured = false
     await this.session.append({ type: "turn/start", data: { turn } })
-    this.undoTracker.beginTurn(this.session.sessionId, turn)
     emitSafelyFrom(this.context, this, "agent/turn-start", { turn })
 
     try {

@@ -45,6 +45,10 @@ export class TurnUndoTracker {
     this.forwardTarget = parent.rootTarget()
   }
 
+  get isForwarded(): boolean {
+    return this.forwardTarget !== undefined
+  }
+
   beginTurn(sessionId: string, turn: number): void {
     if (this.forwardTarget) return
     this.active = {

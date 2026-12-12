@@ -76,3 +76,11 @@ export function sessionCatalogPath(
 ): string {
   return join(agentStateDir(env), "catalog.json")
 }
+
+/** 返回工作区对应的 Shadow Git 裸仓库目录路径。 */
+export function shadowSnapshotDir(
+  cwd: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  return join(agentStateDir(env), "snapshots", `${workspaceBucket(cwd)}.git`)
+}
